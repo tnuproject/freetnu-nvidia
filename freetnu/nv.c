@@ -416,8 +416,17 @@ rc_tick(void *arg)
 {
 	struct gpu *g = arg;
 
-	if (g->nv.rc_timer_enabled && rm_run_rc_callback(NULL, &g->nv) == NV_OK && g->nv.rc_timer_enabled)
+	if (g->nv.rc_timer_enabled && RM(rm_run_rc_callback, &g->nv) == NV_OK && g->nv.rc_timer_enabled)
 		ktimer_set(&g->rc, rc_tick, g, 1000000);
+	/* on battery the GPU has other limits than on the mains */
+	if ((g->nv.flags & NV_FLAG_INITIALIZED) && g == gpus) {
+		static int was = -1;
+		int now = freetnu_power_source();
+
+		if ((now & 4) && was >= 0 && ((was ^ now) & 1))
+			RM(rm_power_source_change_event, !(now & 1));
+		was = now;
+	}
 }
 NvS32
 nv_start_rc_timer(nv_state_t *nv)
@@ -439,7 +448,7 @@ nv_stop_rc_timer(nv_state_t *nv)
 }
 
 struct nv_nano_timer { struct ktimer t; nv_state_t *nv; void *event; };
-static void nano_tick(void *arg) { nv_nano_timer_t *t = arg; rm_run_nano_timer_callback(NULL, t->nv, t->event); }
+static void nano_tick(void *arg) { nv_nano_timer_t *t = arg; RM(rm_run_nano_timer_callback, t->nv, t->event); }
 void
 nv_create_nano_timer(nv_state_t *nv, void *event, nv_nano_timer_t **t)
 {
@@ -474,14 +483,14 @@ bh_run(void *arg)
 {
 	struct gpu *g = arg;
 
-	rm_isr_bh(NULL, &g->nv);
+	RM(rm_isr_bh, &g->nv);
 }
 static void
 bh2_run(void *arg)
 {
 	struct gpu *g = arg;
 
-	rm_isr_bh_unlocked(NULL, &g->nv);
+	RM(rm_isr_bh_unlocked, &g->nv);
 }
 
 static int
@@ -491,8 +500,8 @@ nvk_intr(void *arg)
 	NvU32 faults = 0, more = 0;
 	NvBool ours;
 
-	rm_gpu_handle_mmu_faults(NULL, &g->nv, &faults);
-	ours = rm_isr(NULL, &g->nv, &more);
+	RM(rm_gpu_handle_mmu_faults, &g->nv, &faults);
+	ours = RM(rm_isr, &g->nv, &more);
 	if (more)
 		kqueue_put(&g->bhq, &g->bh, bh_run, g);
 	else if (faults != 0)
@@ -516,23 +525,23 @@ gpu_release(struct gpu *g)
 }
 
 static int
-gpu_start(struct gpu *g)
+start_once(struct gpu *g)
 {
 	nv_state_t *nv = &g->nv;
 	uint32_t caps = freetnu_intr_caps(g->bus, g->dev, g->fn);
 	NvU32 msi = 0;
 
-	if (rm_ref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_COARSE) != NV_OK)
+	if (RM(rm_ref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE) != NV_OK)
 		return -E_INVAL;
 	kqueue_start(&g->bhq, "nvidia intr");
 	kqueue_start(&g->bh2q, "nvidia fault");
 	kqueue_start(&g->queue, "nvidia work");
 	nv->queue = (struct os_work_queue *)&g->queue;
-	rm_read_registry_dword(NULL, nv, "EnableMSI", &msi);
+	RM(rm_read_registry_dword, nv, "EnableMSI", &msi);
 	if (msi == 1 && (caps & 2)) {
 		nv->flags |= NV_FLAG_USES_MSI;
 		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 1, 0, nvk_intr, g, "nvidia");
-	} else if (msi == 1 && (caps & 4) && rm_is_msix_allowed(NULL, nv)) {
+	} else if (msi == 1 && (caps & 4) && RM(rm_is_msix_allowed, nv)) {
 		nv->flags |= NV_FLAG_USES_MSIX;
 		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 2, 0, nvk_intr, g, "nvidia");
 	} else if (caps & 1)
@@ -541,20 +550,65 @@ gpu_start(struct gpu *g)
 		nvk_log("nvidia: the GPU has no interrupt that can be used\n");
 		goto fail;
 	}
-	if (!rm_init_adapter(NULL, nv)) {
-		nvk_log("nvidia: GPU %02x:%02x.%d could not be started (its log is above)\n", g->bus, g->dev, g->fn);
+	if (!RM(rm_init_adapter, nv))
 		goto fail;
-	}
-	rm_get_gpu_uuid_raw(NULL, nv);
+	RM(rm_get_gpu_uuid_raw, nv);
 	nv->flags |= NV_FLAG_INITIALIZED;
-	rm_request_dnotifier_state(NULL, nv);
-	rm_unref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_FINE);
+	RM(rm_request_dnotifier_state, nv);
+	RM(rm_unref_dynamic_power, nv, NV_DYNAMIC_PM_FINE);
 	return 0;
 fail:
 	gpu_release(g);
-	rm_unref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_COARSE);
+	if (nv->flags & NV_FLAG_TRIGGER_FLR) {
+		nv->flags &= ~NV_FLAG_TRIGGER_FLR;
+		os_pci_trigger_flr(nv->handle);
+	}
+	RM(rm_unref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE);
 	return -E_IO;
 }
+
+/*
+ * A GPU that the system before this one (a warm start), or an attempt that
+ * failed, left half started refuses to start: its firmware is still there. A
+ * reset of the function clears that, so there is a second attempt after one.
+ * Not for the GPU that shows the picture: it would go dark.
+ */
+static int
+gpu_start(struct gpu *g)
+{
+	NvU32 w, h, depth, pitch;
+	NvU64 pa, size;
+	int rc;
+
+	if (freetnu_pci_wake(g->bus, g->dev, g->fn) != 0) {
+		freetnu_nv_failed(g->minor, "the GPU does not wake up: its supply or its PCI Express link is off (see dmesg, lines with \"pci:\")");
+		return -E_IO;
+	}
+	nvk_errors_start();
+	rc = start_once(g);
+	if (rc == -E_IO) {
+		nv_get_screen_info(&g->nv, &pa, &w, &h, &depth, &pitch, &size);
+		if (size == 0 && freetnu_pci_reset(g->bus, g->dev, g->fn)) {
+			const char *how = "";
+#ifdef FREETNU_CLOSED_RM
+			/* this one can do without the GPU's firmware processor */
+			if (g->nv.request_firmware && g->nv.allow_fallback_to_monolithic_rm) {
+				g->nv.request_firmware = NV_FALSE;
+				g->nv.request_fw_client_rm = NV_FALSE;
+				how = ", without its firmware processor";
+			}
+#endif
+			nvk_log("nvidia: GPU %02x:%02x.%d did not start; once more after a reset%s\n", g->bus, g->dev, g->fn, how);
+			rc = start_once(g);
+		}
+	}
+	freetnu_nv_failed(g->minor, rc != 0 ? nvk_errors() : NULL);
+	if (rc != 0)
+		nvk_log("nvidia: GPU %02x:%02x.%d could not be started; why is above and in /proc/driver/nvidia/gpus/0000:%02x:%02x.%d/failure\n",
+		    g->bus, g->dev, g->fn, g->bus, g->dev, g->fn);
+	return rc;
+}
+
 
 static void
 gpu_stop(struct gpu *g)
@@ -563,12 +617,12 @@ gpu_stop(struct gpu *g)
 
 	if (!(nv->flags & NV_FLAG_INITIALIZED))
 		return;
-	rm_ref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_FINE);
-	rm_disable_adapter(NULL, nv);
+	RM(rm_ref_dynamic_power, nv, NV_DYNAMIC_PM_FINE);
+	RM(rm_disable_adapter, nv);
 	gpu_release(g);
-	rm_shutdown_adapter(NULL, nv);
+	RM(rm_shutdown_adapter, nv);
 	nv->flags &= ~NV_FLAG_INITIALIZED;
-	rm_unref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_COARSE);
+	RM(rm_unref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE);
 }
 
 static int
@@ -579,7 +633,7 @@ gpu_get(struct gpu *g)		/* g->lock is held */
 	if (!(g->nv.flags & NV_FLAG_INITIALIZED)) {
 		if ((rc = gpu_start(g)) != 0)
 			return rc;
-	} else if (rm_is_device_sequestered(NULL, &g->nv))
+	} else if (RM(rm_is_device_sequestered, &g->nv))
 		return -E_BUSY;
 	g->usage++;
 	return 0;
@@ -603,7 +657,7 @@ open_gpu(NvU32 id, struct nvidia_stack_s *sp, NvBool reset_aware)
 	ksem_down(&g->lock);
 	rc = gpu_get(g);
 	if (rc == 0 && !reset_aware)
-		rm_set_external_kernel_client_count(NULL, &g->nv, NV_TRUE);
+		RM(rm_set_external_kernel_client_count, &g->nv, NV_TRUE);
 	ksem_up(&g->lock);
 	return rc;
 }
@@ -616,7 +670,7 @@ close_gpu(NvU32 id, struct nvidia_stack_s *sp, NvBool reset_aware)
 		return;
 	ksem_down(&g->lock);
 	if (!reset_aware)
-		rm_set_external_kernel_client_count(NULL, &g->nv, NV_FALSE);
+		RM(rm_set_external_kernel_client_count, &g->nv, NV_FALSE);
 	gpu_put(g);
 	ksem_up(&g->lock);
 }
@@ -642,8 +696,17 @@ enumerate_gpus(nv_gpu_info_t *i)
 		gpu_info(&i[n++], g);
 	return n;
 }
-static int no_stack(struct nvidia_stack_s **sp) { *sp = NULL; return 0; }
-static void no_stack_free(struct nvidia_stack_s *sp) { }
+static int
+stack_get(struct nvidia_stack_s **sp)
+{
+	*sp = nvk_stack();
+#ifdef FREETNU_CLOSED_RM
+	if (*sp == NULL)
+		return -E_NOMEM;
+#endif
+	return 0;
+}
+static void stack_put(struct nvidia_stack_s *sp) { nvk_stack_done(&sp); }
 static int set_modeset(const nvidia_modeset_callbacks_t *cb) { if (modeset != NULL && cb != NULL) return -E_INVAL; modeset = cb; return 0; }
 static void modeset_op(struct nvidia_stack_s *sp, void *op) { rm_kernel_rmapi_op(sp, op); }
 
@@ -655,8 +718,8 @@ nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *ops)
 		return NV_ERR_GENERIC;
 	}
 	ops->system_info.allow_write_combining = NV_TRUE;
-	ops->alloc_stack = no_stack;
-	ops->free_stack = no_stack_free;
+	ops->alloc_stack = stack_get;
+	ops->free_stack = stack_put;
 	ops->enumerate_gpus = enumerate_gpus;
 	ops->open_gpu = open_gpu;
 	ops->close_gpu = close_gpu;
@@ -691,7 +754,7 @@ file_open(int minor, int flags, void **out)
 	}
 	ksem_down(&g->lock);
 	f->open_rc = gpu_get(g);
-	f->open_status = f->open_rc == 0 ? NV_OK : rm_get_adapter_status_external(NULL, &g->nv);
+	f->open_status = f->open_rc == 0 ? NV_OK : RM(rm_get_adapter_status_external, &g->nv);
 	if (f->open_rc == 0)
 		f->gpu = g;
 	ksem_up(&g->lock);
@@ -725,7 +788,7 @@ file_close(void *p)
 	struct event *v;
 
 	if (g != NULL) {
-		rm_cleanup_file_private(NULL, &g->nv, &f->nvfp);
+		RM(rm_cleanup_file_private, &g->nv, &f->nvfp);
 		if (g == &ctl) {
 			if (--ctl.usage == 0)
 				ctl.nv.flags &= ~NV_FLAG_INITIALIZED;
@@ -796,7 +859,7 @@ check_size(uint32_t cmd, size_t size)
 		{ NV_ESC_EXPORT_TO_DMABUF_FD, 0, sizeof(nv_ioctl_export_to_dma_buf_fd_t) },
 		{ NV_ESC_WAIT_OPEN_COMPLETE, 0, sizeof(nv_ioctl_wait_open_complete_t) },
 	};
-	NV_STATUS s = rm_validate_ioctls(NULL, cmd, size);
+	NV_STATUS s = RM(rm_validate_ioctls, cmd, size);
 	size_t i;
 
 	if (s != NV_ERR_INVALID_COMMAND)
@@ -828,7 +891,7 @@ do_ioctl(struct file *f, uint32_t cmd, void *arg, size_t size)
 	case NV_ESC_CARD_INFO:
 		return g == &ctl ? card_info(arg, size / sizeof(nv_ioctl_card_info_t)) : -E_INVAL;
 	case NV_ESC_CHECK_VERSION_STR:
-		return g == &ctl && rm_perform_version_check(NULL, arg, size) == NV_OK ? 0 : -E_INVAL;
+		return g == &ctl && RM(rm_perform_version_check, arg, size) == NV_OK ? 0 : -E_INVAL;
 	case NV_ESC_SYS_PARAMS:
 		if (g != &ctl)
 			return -E_INVAL;
@@ -858,7 +921,7 @@ do_ioctl(struct file *f, uint32_t cmd, void *arg, size_t size)
 		((nv_ioctl_export_to_dma_buf_fd_t *)arg)->status = NV_ERR_NOT_SUPPORTED;
 		return 0;
 	default:
-		return rm_ioctl(NULL, nv, &f->nvfp, cmd, arg, size) == NV_OK ? 0 : -E_INVAL;
+		return RM(rm_ioctl, nv, &f->nvfp, cmd, arg, size) == NV_OK ? 0 : -E_INVAL;
 	}
 }
 
@@ -1008,27 +1071,6 @@ read_bars(struct gpu *g)
 	nv->fb = &nv->bars[NV_GPU_BAR_INDEX_FB];
 }
 
-/* out of D3, where the kernel or the firmware may have put it */
-static void
-power_up(struct gpu *g)
-{
-	int c = freetnu_pci_read(g->bus, g->dev, g->fn, 0x34) & 0xfc, n;
-	uint32_t v;
-
-	for (n = 0; c >= 0x40 && n < 48; n++) {
-		v = freetnu_pci_read(g->bus, g->dev, g->fn, c);
-		if ((v & 0xff) == 1) {
-			v = freetnu_pci_read(g->bus, g->dev, g->fn, c + 4);
-			if (v & 3) {
-				freetnu_pci_write(g->bus, g->dev, g->fn, c + 4, v & ~3u & 0x7fff);
-				freetnu_delay(20000);
-			}
-			return;
-		}
-		c = v >> 8 & 0xfc;
-	}
-}
-
 static int
 attach(int bus, int dev, int fn)
 {
@@ -1056,8 +1098,12 @@ attach(int bus, int dev, int fn)
 	g->bus = bus; g->dev = dev; g->fn = fn;
 	g->lock.count = g->map_lock.count = 1;
 	g->safe_to_map = g->revoked = 1;
-	power_up(g);
-	if (!rm_wait_for_bar_firewall(NULL, 0, bus, dev, fn, id >> 16, sub >> 16))
+	/* the kernel or the firmware may have put it to sleep, with its port */
+	if (freetnu_pci_wake(bus, dev, fn) != 0) {
+		nvk_log("nvidia: %02x:%02x.%d does not wake up\n", bus, dev, fn);
+		goto fail;
+	}
+	if (!RM(rm_wait_for_bar_firewall, 0, bus, dev, fn, id >> 16, sub >> 16))
 		goto fail;
 	read_bars(g);
 	if (nv->regs->size == 0 || nv->fb->size == 0) {
@@ -1077,23 +1123,23 @@ attach(int bus, int dev, int fn)
 	nv->handle = os_pci_init_handle(0, bus, dev, fn, NULL, NULL);
 	nv->interrupt_line = freetnu_pci_read(bus, dev, fn, 0x3c) & 0xff;
 	nv->cpu_numa_node_id = -1;
-	if (!rm_init_event_locks(NULL, nv))
+	if (!RM(rm_init_event_locks, nv))
 		goto fail;
-	if (rm_is_supported_device(NULL, nv) != NV_OK)
+	if (RM(rm_is_supported_device, nv) != NV_OK)
 		goto fail_locks;
-	if (!rm_init_private_state(NULL, nv)) {
+	if (!RM(rm_init_private_state, nv)) {
 		nvk_log("nvidia: rm_init_private_state failed\n");
 		goto fail_locks;
 	}
-	rm_init_dynamic_power_management(NULL, nv, NV_FALSE);
-	rm_get_gpu_uuid_raw(NULL, nv);
-	rm_set_rm_firmware_requested(NULL, nv);
+	RM(rm_init_dynamic_power_management, nv, NV_FALSE);
+	RM(rm_get_gpu_uuid_raw, nv);
+	RM(rm_set_rm_firmware_requested, nv);
 	g->minor = minors++;
 	for (p = &gpus; *p != NULL; p = &(*p)->next)
 		;
 	*p = g;
-	rm_notify_gpu_addition(NULL, nv);
-	rm_enable_dynamic_power_management(NULL, nv);
+	RM(rm_notify_gpu_addition, nv);
+	RM(rm_enable_dynamic_power_management, nv);
 	name = rm_get_device_name(id >> 16, sub, sub >> 16);
 	nvk_log("nvidia: GPU %d at %02x:%02x.%d: %s, registers %#llx (%llu MiB), memory window %#llx (%llu MiB)\n",
 	    g->minor, bus, dev, fn, name != NULL ? name : "NVIDIA GPU", (unsigned long long)nv->regs->cpu_address, (unsigned long long)nv->regs->size >> 20,
@@ -1107,7 +1153,7 @@ attach(int bus, int dev, int fn)
 	}
 	return 1;
 fail_locks:
-	rm_destroy_event_locks(NULL, nv);
+	RM(rm_destroy_event_locks, nv);
 fail:
 	nvk_free(g);
 	return 0;
@@ -1138,11 +1184,11 @@ kmod_init(void)
 	ctl.lock.count = ctl.map_lock.count = 1;
 	ctl.minor = NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE;
 	nvk_registry_defaults();
-	if (!rm_init_rm(NULL)) {
+	if (!RM0(rm_init_rm)) {
 		nvk_log("nvidia: the resource manager did not start\n");
 		return 5;
 	}
-	if (!rm_init_event_locks(NULL, &ctl.nv))
+	if (!RM(rm_init_event_locks, &ctl.nv))
 		return 12;
 	if (nv_attach_all() == 0) {
 		nvk_log("nvidia: no GPU that this driver supports\n");
@@ -1202,19 +1248,152 @@ nv_get_screen_info(nv_state_t *nv, NvU64 *pa, NvU32 *w, NvU32 *h, NvU32 *depth, 
 	*size = (NvU64)*h * *pitch;
 }
 
-/* ------------------------------------------------------------ ACPI: no interpreter for it yet */
+/* ------------------------------------------------------------ ACPI: what the laptop's maker knows about the GPU */
 
+static int
+acpi(nv_state_t *nv, const char *method, const struct acpi_call *c, void *out, size_t room)
+{
+	struct gpu *g = nv != NULL ? GPU(nv) : gpus;
+
+	/* methods wait and take locks */
+	if (g == NULL || !freetnu_can_sleep())
+		return -1;
+	return freetnu_acpi_call(g->bus, g->dev, g->fn, method, c, out, room > 0x7fffffff ? 0x7fffffff : room);
+}
+
+/* NVIF and WMMX are of the time before the GPUs this driver knows */
 void nv_acpi_methods_init(NvU32 *found) { *found = 0; }
 void nv_acpi_methods_uninit(void) { }
 NV_STATUS nv_acpi_method(NvU32 c, NvU32 f, NvU32 s, void *in, NvU16 is, NvU32 *st, void *out, NvU16 *os) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 *g, NvU32 r, NvU32 f, NvU32 *d) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_dsm_method(nv_state_t *nv, NvU8 *g, NvU32 r, NvBool n, NvU32 f, void *in, NvU16 is, NvU32 *st, void *out, NvU16 *os) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_ddc_method(nv_state_t *nv, void *e, NvU32 *s, NvBool m) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_dod_method(nv_state_t *nv, NvU32 *o, NvU32 *s) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_rom_method(nv_state_t *nv, NvU32 *i, NvU32 *o) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_acpi_get_powersource(NvU32 *ac) { return NV_ERR_NOT_SUPPORTED; }
-NvBool nv_acpi_is_battery_present(void) { return NV_FALSE; }
-NV_STATUS nv_acpi_mux_method(nv_state_t *nv, NvU32 *o, NvU32 id, const char *n) { return NV_ERR_NOT_SUPPORTED; }
+
+static NV_STATUS
+dsm(nv_state_t *nv, const char *method, struct acpi_call *c, NvU32 *st, void *out, NvU16 *os)
+{
+	int n = acpi(nv, method, c, out, *os);
+
+	if (n == -28)	/* ENOSPC */
+		return NV_ERR_BUFFER_TOO_SMALL;
+	if (n < 0)
+		return n == -2 ? NV_ERR_NOT_SUPPORTED : NV_ERR_OPERATING_SYSTEM;
+	*os = n;
+	if (st != NULL && n >= 4)
+		memcpy(st, out, 4);
+	return NV_OK;
+}
+
+NV_STATUS
+nv_acpi_dsm_method(nv_state_t *nv, NvU8 *guid, NvU32 rev, NvBool nvpcf, NvU32 f, void *in, NvU16 is, NvU32 *st, void *out, NvU16 *os)
+{
+	struct acpi_call c = { .guid = guid, .ints = { rev, f }, .n = 2, .data = in, .len = is };
+
+	if (in == NULL || out == NULL || os == NULL)
+		return NV_ERR_INVALID_ARGUMENT;
+	/* the platform controller has a device of its own */
+	return dsm(nv, nvpcf ? "\\_SB_.NPCF._DSM" : "_DSM", &c, st, out, os);
+}
+
+NV_STATUS
+nv_acpi_d3cold_dsm_for_upstream_port(nv_state_t *nv, NvU8 *guid, NvU32 rev, NvU32 f, NvU32 *d)
+{
+	struct acpi_call c = { .guid = guid, .ints = { rev, f }, .n = 2, .data = (void *)d, .len = 4, .data_is_int = 1, .up = 1 };
+	NvU32 v = 0;
+	NvU16 n = sizeof(v);
+	NV_STATUS s = dsm(nv, "_DSM", &c, NULL, &v, &n);
+
+	if (s == NV_OK)
+		*d = v;
+	return s;
+}
+
+NV_STATUS
+nv_acpi_rom_method(nv_state_t *nv, NvU32 *in, NvU32 *out)
+{
+	struct acpi_call c = { .ints = { in[0], in[1] }, .n = 2 };
+	NV_STATUS s = NV_ERR_GENERIC;
+	void *b;
+
+	/* some give 4 KiB whatever was asked for */
+	if (in[1] > 65536 || (b = nvk_alloc(65536)) == NULL)
+		return NV_ERR_INVALID_ARGUMENT;
+	if (acpi(nv, "_ROM", &c, b, 65536) >= (int)in[1]) {
+		memcpy(out, b, in[1]);
+		s = NV_OK;
+	}
+	nvk_free(b);
+	return s;
+}
+
+NV_STATUS
+nv_acpi_dod_method(nv_state_t *nv, NvU32 *o, NvU32 *size)
+{
+	struct acpi_call c = { .n = 0 };
+	int n = acpi(nv, "_DOD", &c, o, *size);
+
+	if (n < 0)
+		return NV_ERR_GENERIC;
+	*size = n;
+	return NV_OK;
+}
+
+/* the panel and the switch between the GPUs are devices below the GPU's */
+static int
+child(nv_state_t *nv, const char *method, const NvU32 *ids, int n, NvU32 mask, struct acpi_call *c, void *out, size_t room)
+{
+	int r = -2;
+
+	c->child_mask = mask;
+	while (n-- > 0 && r == -2) {
+		c->child = *ids++;
+		r = acpi(nv, method, c, out, room);
+	}
+	return r;
+}
+
+NV_STATUS
+nv_acpi_ddc_method(nv_state_t *nv, void *edid, NvU32 *size, NvBool more)
+{
+	static const NvU32 panels[] = { 0x110, 0x118, 0x400, 0xa420 };
+	struct acpi_call c = { .n = 1 };
+	int i, n;
+
+	for (i = more ? 2 : 1; i >= 1; i--) {
+		c.ints[0] = i;
+		n = child(nv, "_DDC", panels, 4, 0xffff, &c, edid, *size);
+		if (n == -28)
+			return NV_ERR_BUFFER_TOO_SMALL;
+		if (n > 4) {	/* (an integer is an error) */
+			*size = n;
+			return NV_OK;
+		}
+	}
+	return NV_ERR_GENERIC;
+}
+
+NV_STATUS
+nv_acpi_mux_method(nv_state_t *nv, NvU32 *o, NvU32 id, const char *name)
+{
+	struct acpi_call c = { .ints = { *o }, .n = 1 };
+	NvU32 v;
+
+	if (strcmp(name, "MXDS") != 0 && strcmp(name, "MXDM") != 0)
+		return NV_ERR_NOT_SUPPORTED;
+	if (child(nv, name, &id, 1, 0xffffffff, &c, &v, sizeof(v)) != 4)
+		return NV_ERR_GENERIC;
+	*o = v;
+	return NV_OK;
+}
+
+NV_STATUS
+nv_acpi_get_powersource(NvU32 *ac)
+{
+	int p = freetnu_power_source();
+
+	if (!(p & 4))
+		return NV_ERR_NOT_SUPPORTED;
+	*ac = p & 1;
+	return NV_OK;
+}
+NvBool nv_acpi_is_battery_present(void) { return (freetnu_power_source() & 2) != 0; }
 
 /* ------------------------------------------------------------ power management: the GPU stays on while it is open */
 
@@ -1227,7 +1406,7 @@ NvBool nv_platform_supports_s0ix(void) { return NV_FALSE; }
 NvBool nv_s2idle_pm_configured(void) { return NV_FALSE; }
 void nv_allow_runtime_suspend(nv_state_t *nv) { }
 void nv_disallow_runtime_suspend(nv_state_t *nv) { }
-NvBool nv_is_chassis_notebook(void) { return NV_TRUE; }
+NvBool nv_is_chassis_notebook(void) { return nv_acpi_is_battery_present(); }
 
 /* ------------------------------------------------------------ hardware that is not here */
 

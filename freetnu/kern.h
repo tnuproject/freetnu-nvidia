@@ -51,6 +51,24 @@ void	freetnu_kthread_spawn(void (*)(void *), void *, const char *name);
 uint32_t freetnu_pci_read(int bus, int dev, int func, int reg);
 void	freetnu_pci_write(int bus, int dev, int func, int reg, uint32_t);
 int	freetnu_pci_next_bus(int after);
+/* kernel/src/drivers/pcipower.rs */
+int	freetnu_pci_wake(int bus, int dev, int func);	/* 0: it answers, in D0 */
+int	freetnu_pci_reset(int bus, int dev, int func);	/* 1: function-level reset done */
+struct acpi_call {		/* the arguments, in this order */
+	const uint8_t *guid;	/* 16 bytes, or NULL */
+	uint32_t ints[3];
+	int	n;		/* how many of them */
+	const uint8_t *data;	/* a buffer, or NULL */
+	int	len;
+	int	data_is_int;	/* 4 bytes, given as a number */
+	int	up;		/* ask the port above instead */
+	uint32_t child, child_mask;	/* mask: the device below with this _ADR */
+};
+/* the length of the result, -2 there is no such method, -5 it failed, -28 no room */
+int	freetnu_acpi_call(int bus, int dev, int func, const char *method,
+	    const struct acpi_call *, void *out, int room);
+uint64_t freetnu_acpi_rsdp(void);
+int	freetnu_power_source(void);	/* 1 on the mains, 2 has a battery, 4 known */
 uint32_t freetnu_intr_caps(int bus, int dev, int func);
 uint64_t freetnu_intr_establish(int bus, int dev, int func, int kind, int entry,
 	    int (*)(void *), void *, const char *name);
@@ -78,6 +96,8 @@ struct nv_file_ops {		/* results: 0 or a negative Linux errno */
 void	freetnu_nv_register(int kind, const struct nv_file_ops *);
 /* /dev/nvidiaN exists; pci: "0000:01:00.0" */
 void	freetnu_nv_device(int minor, int bus, int dev, int func, const char *name);
+/* why the GPU did not start (NULL: it did) */
+void	freetnu_nv_failed(int minor, const char *why);
 void	freetnu_nv_range(void *ranges, uint64_t pa, uint64_t size);
 /* the open file behind a descriptor of the caller, and its minor number */
 void	*freetnu_nv_file_get(int fd, int *minor, void **hold);
@@ -140,6 +160,8 @@ int	strncmp(const char *, const char *, size_t);
 void	*nvk_alloc(size_t);		/* zeroed; NULL when there is none */
 void	nvk_free(void *);
 void	nvk_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void	nvk_errors_start(void);
+const char *nvk_errors(void);
 
 struct ksem {				/* counting semaphore; 1: a mutex */
 	int	count;
@@ -181,5 +203,24 @@ extern struct kqueue nvk_queue;		/* work that belongs to no device */
 /* spdm.c, nv.c, reg.c, modeset.c */
 int	nv_attach_all(void);
 void	nvk_registry_defaults(void);
+
+/*
+ * Calls into the resource manager. The one built from source here runs on
+ * the caller's stack. NVIDIA's binary one (closed.c) changes to a stack that
+ * it is given, one for each call that is under way.
+ */
+struct nvidia_stack_s;
+#ifdef FREETNU_CLOSED_RM
+struct nvidia_stack_s *nvk_stack(void);
+void	nvk_stack_done(struct nvidia_stack_s **);
+#define RM_SP struct nvidia_stack_s *sp_ __attribute__((cleanup(nvk_stack_done))) = nvk_stack()
+#define RM(f, ...) ({ RM_SP; f(sp_, __VA_ARGS__); })
+#define RM0(f) ({ RM_SP; f(sp_); })
+#else
+static inline struct nvidia_stack_s *nvk_stack(void) { return NULL; }
+static inline void nvk_stack_done(struct nvidia_stack_s **sp) { }
+#define RM(f, ...) f(NULL, __VA_ARGS__)
+#define RM0(f) f(NULL)
+#endif
 
 #endif

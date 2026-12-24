@@ -203,6 +203,22 @@ out_string(const char *s)
 	freetnu_log(s, n);
 }
 
+/* the errors of the last start of a GPU, the first ones: they are the cause */
+static char errors[3000];
+static size_t nerrors;
+void nvk_errors_start(void) { nerrors = 0; errors[0] = 0; }
+const char *nvk_errors(void) { return nerrors != 0 ? errors : "the driver gave no reason"; }
+static void
+keep(const char *s)
+{
+	size_t n = strlen(s);
+
+	if (nerrors + n >= sizeof(errors) - 1)
+		return;
+	memcpy(errors + nerrors, s, n + 1);
+	nerrors += n;
+}
+
 int
 nv_vprintf(NvU32 l, const char *f, va_list ap)
 {
@@ -212,6 +228,8 @@ nv_vprintf(NvU32 l, const char *f, va_list ap)
 		return 0;
 	n = vsnprintf(text, sizeof(text), f, ap);
 	out_string(text);
+	if (l >= NV_DBG_ERRORS)
+		keep(text);
 	return n;
 }
 int nv_printf(NvU32 l, const char *f, ...)
@@ -455,7 +473,7 @@ item_run(void *arg)
 	void *data = i->data;
 
 	nvk_free(i);
-	rm_execute_work_item(NULL, data);
+	RM(rm_execute_work_item, data);
 }
 
 NV_STATUS
@@ -512,21 +530,21 @@ os_pci_init_handle(NvU32 domain, NvU8 bus, NvU8 slot, NvU8 fn, NvU16 *vendor, Nv
 	return H(bus, slot, fn);
 }
 
-/* the kernel reaches the first 256 bytes; what lies beyond reads as absent */
-static uint32_t cfg(void *h, NvU32 off) { return off < 256 ? freetnu_pci_read(BUS(h), DEV(h), FN(h), off & ~3) : 0xffffffff; }
+/* 4096 bytes; what a function does not have reads as ones */
+static uint32_t cfg(void *h, NvU32 off) { return off < 4096 ? freetnu_pci_read(BUS(h), DEV(h), FN(h), off & ~3) : 0xffffffff; }
 NV_STATUS os_pci_read_byte(void *h, NvU32 off, NvU8 *v)
-{ *v = cfg(h, off) >> (off & 3) * 8; return off < 256 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
+{ *v = cfg(h, off) >> (off & 3) * 8; return off < 4096 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
 NV_STATUS os_pci_read_word(void *h, NvU32 off, NvU16 *v)
-{ *v = cfg(h, off) >> (off & 2) * 8; return off < 256 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
+{ *v = cfg(h, off) >> (off & 2) * 8; return off < 4096 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
 NV_STATUS os_pci_read_dword(void *h, NvU32 off, NvU32 *v)
-{ *v = cfg(h, off); return off < 256 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
+{ *v = cfg(h, off); return off < 4096 ? NV_OK : NV_ERR_NOT_SUPPORTED; }
 static NV_STATUS
 put(void *h, NvU32 off, NvU32 v, NvU32 mask)
 {
 	int s = (off & 3) * 8;
 	uint32_t old;
 
-	if (off >= 256)
+	if (off >= 4096)
 		return NV_ERR_NOT_SUPPORTED;
 	old = mask == 0xffffffff ? 0 : cfg(h, off);
 	if (mask != 0xffffffff && (off & ~3) == 4)
@@ -539,7 +557,7 @@ NV_STATUS os_pci_write_word(void *h, NvU32 off, NvU16 v) { return put(h, off, v,
 NV_STATUS os_pci_write_dword(void *h, NvU32 off, NvU32 v) { return put(h, off, v, 0xffffffff); }
 NvBool os_pci_remove_supported(void) { return NV_FALSE; }
 void os_pci_remove(void *h) { }
-void os_pci_trigger_flr(void *h) { }
+void os_pci_trigger_flr(void *h) { freetnu_pci_reset(BUS(h), DEV(h), FN(h)); }
 NV_STATUS os_enable_pci_req_atomics(void *h, enum os_pci_req_atomics_type t) { return NV_ERR_NOT_SUPPORTED; }
 
 NvU8 os_io_read_byte(NvU32 p) { NvU8 v; __asm__ volatile("inb %w1,%0" : "=a"(v) : "Nd"(p)); return v; }
@@ -562,7 +580,16 @@ os_get_version_info(os_version_info *v)
 	v->os_build_date_plus_str = "FreeTNU";
 	return NV_OK;
 }
-NV_STATUS os_get_is_openrm(NvBool *v) { *v = NV_TRUE; return NV_OK; }
+NV_STATUS
+os_get_is_openrm(NvBool *v)
+{
+#ifdef FREETNU_CLOSED_RM
+	*v = NV_FALSE;
+#else
+	*v = NV_TRUE;
+#endif
+	return NV_OK;
+}
 NV_STATUS os_get_random_bytes(NvU8 *b, NvU16 n) { freetnu_random(b, n); return NV_OK; }
 NvBool os_is_efi_enabled(void) { return NV_TRUE; }
 NvBool os_is_xen_dom0(void) { return NV_FALSE; }
@@ -575,7 +602,14 @@ NV_STATUS os_device_vm_present(void) { return NV_ERR_NOT_SUPPORTED; }
 NvBool os_is_bif_reset_supported(void *h) { return NV_FALSE; }
 NvBool os_is_nvswitch_present(void) { return NV_FALSE; }
 NV_STATUS os_get_smbios_header(NvU64 *a) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS os_get_acpi_rsdp_from_uefi(NvU32 *a) { *a = 0; return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS
+os_get_acpi_rsdp_from_uefi(NvU32 *a)
+{
+	uint64_t p = freetnu_acpi_rsdp();
+
+	*a = p >> 32 ? 0 : p;
+	return *a != 0 ? NV_OK : NV_ERR_NOT_SUPPORTED;
+}
 NvBool os_supports_kernel_suspend_notifiers(void) { return NV_FALSE; }
 NV_STATUS os_iommu_sva_bind(void *a, void **h, NvU32 *p) { return NV_ERR_NOT_SUPPORTED; }
 void os_iommu_sva_unbind(void *h) { }

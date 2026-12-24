@@ -87,7 +87,16 @@ NvBool nvkms_syncpt_op(enum NvKmsSyncPtOp op, NvKmsSyncPtOpParams *p) { return N
 NvBool nvkms_kernel_supports_syncpts(void) { return NV_FALSE; }
 
 /* the resource manager */
-void nvkms_call_rm(void *op) { rm.op(NULL, op); }
+void
+nvkms_call_rm(void *op)
+{
+	struct nvidia_stack_s *sp;	/* (NULL where none is needed) */
+
+	if (rm.alloc_stack(&sp) != 0)
+		return;
+	rm.op(sp, op);
+	rm.free_stack(sp);
+}
 NvBool nvkms_open_gpu(NvU32 id, NvBool aware) { return rm.open_gpu(id, NULL, aware) == 0; }
 void nvkms_close_gpu(NvU32 id, NvBool aware) { rm.close_gpu(id, NULL, aware); }
 NvU32 nvkms_enumerate_gpus(nv_gpu_info_t *i) { return rm.enumerate_gpus(i); }
