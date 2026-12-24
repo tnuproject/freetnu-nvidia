@@ -161,6 +161,7 @@ void	*nvk_alloc(size_t);		/* zeroed; NULL when there is none */
 void	nvk_free(void *);
 void	nvk_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void	nvk_errors_start(void);
+void	nvk_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *nvk_errors(void);
 
 struct ksem {				/* counting semaphore; 1: a mutex */

@@ -25,6 +25,8 @@ struct gpu {
 	struct ksem	map_lock;
 	int		safe_to_map, revoked;
 	uint64_t	intr;
+	const char	*intr_kind;
+	uint32_t	nintr;		/* since the last start */
 	struct kqueue	queue;		/* RM's own work: nv.queue */
 	struct kqueue	bhq, bh2q;	/* second half of interrupts */
 	struct kwork	bh, bh2;
@@ -500,6 +502,7 @@ nvk_intr(void *arg)
 	NvU32 faults = 0, more = 0;
 	NvBool ours;
 
+	g->nintr++;
 	RM(rm_gpu_handle_mmu_faults, &g->nv, &faults);
 	ours = RM(rm_isr, &g->nv, &more);
 	if (more)
@@ -524,34 +527,69 @@ gpu_release(struct gpu *g)
 	kqueue_stop(&g->queue);
 }
 
+/* what a failed start looked like from outside, for a bug report */
+static void
+start_state(struct gpu *g)
+{
+	uint32_t p = freetnu_pci_read(g->bus, g->dev, g->fn, 0x34) & 0xfc, link = 0, pm = 0, v;
+	int i;
+
+	for (i = 0; i < 48 && p >= 0x40; i++, p = v >> 8 & 0xfc) {
+		v = freetnu_pci_read(g->bus, g->dev, g->fn, p);
+		if ((v & 0xff) == 0x10)
+			link = freetnu_pci_read(g->bus, g->dev, g->fn, p + 0x10) >> 16;
+		if ((v & 0xff) == 1)
+			pm = freetnu_pci_read(g->bus, g->dev, g->fn, p + 4);
+	}
+	nvk_error("state: id %08x, command %04x, BAR0 %08x, D%u, link %04x, interrupt %s, %u taken, firmware %s\n",
+	    freetnu_pci_read(g->bus, g->dev, g->fn, 0), freetnu_pci_read(g->bus, g->dev, g->fn, 4) & 0xffff,
+	    freetnu_pci_read(g->bus, g->dev, g->fn, 0x10), pm & 3, link, g->intr_kind, g->nintr,
+	    g->nv.request_firmware ? "asked for" : "not asked for");
+}
+
 static int
 start_once(struct gpu *g)
 {
 	nv_state_t *nv = &g->nv;
 	uint32_t caps = freetnu_intr_caps(g->bus, g->dev, g->fn);
-	NvU32 msi = 0;
+	NvU32 msi = 1;
+	NV_STATUS s;
 
-	if (RM(rm_ref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE) != NV_OK)
+	if ((s = RM(rm_ref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE)) != NV_OK) {
+		nvk_error("the GPU's power management refused (%#x)\n", s);
 		return -E_INVAL;
+	}
+	g->nintr = 0;
 	kqueue_start(&g->bhq, "nvidia intr");
 	kqueue_start(&g->bh2q, "nvidia fault");
 	kqueue_start(&g->queue, "nvidia work");
 	nv->queue = (struct os_work_queue *)&g->queue;
 	RM(rm_read_registry_dword, nv, "EnableMSI", &msi);
-	if (msi == 1 && (caps & 2)) {
-		nv->flags |= NV_FLAG_USES_MSI;
+	if (msi != 0 && (caps & 2) != 0) {
 		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 1, 0, nvk_intr, g, "nvidia");
-	} else if (msi == 1 && (caps & 4) && RM(rm_is_msix_allowed, nv)) {
-		nv->flags |= NV_FLAG_USES_MSIX;
+		if (g->intr != 0)
+			nv->flags |= NV_FLAG_USES_MSI;
+		g->intr_kind = "MSI";
+	}
+	if (g->intr == 0 && msi != 0 && (caps & 4) != 0 && RM(rm_is_msix_allowed, nv)) {
 		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 2, 0, nvk_intr, g, "nvidia");
-	} else if (caps & 1)
-		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 0, 0, nvk_intr, g, "nvidia");
+		if (g->intr != 0)
+			nv->flags |= NV_FLAG_USES_MSIX;
+		g->intr_kind = "MSI-X";
+	}
 	if (g->intr == 0) {
-		nvk_log("nvidia: the GPU has no interrupt that can be used\n");
+		/* where the line leads nowhere, the kernel's clock asks the GPU */
+		g->intr = freetnu_intr_establish(g->bus, g->dev, g->fn, 0, 0, nvk_intr, g, "nvidia");
+		g->intr_kind = caps & 1 ? "INTx" : "none (asked by the clock)";
+	}
+	if (g->intr == 0) {
+		nvk_error("the GPU has no interrupt that can be used (capabilities %#x, EnableMSI %u)\n", caps, msi);
 		goto fail;
 	}
-	if (!RM(rm_init_adapter, nv))
+	if (!RM(rm_init_adapter, nv)) {
+		start_state(g);
 		goto fail;
+	}
 	RM(rm_get_gpu_uuid_raw, nv);
 	nv->flags |= NV_FLAG_INITIALIZED;
 	RM(rm_request_dnotifier_state, nv);
@@ -584,9 +622,11 @@ gpu_start(struct gpu *g)
 		freetnu_nv_failed(g->minor, "the GPU does not wake up: its supply or its PCI Express link is off (see dmesg, lines with \"pci:\")");
 		return -E_IO;
 	}
+	/* what it needs to fetch its firmware and to interrupt */
+	freetnu_pci_write(g->bus, g->dev, g->fn, 4, (freetnu_pci_read(g->bus, g->dev, g->fn, 4) & 0xffff) | 6);
 	nvk_errors_start();
 	rc = start_once(g);
-	if (rc == -E_IO) {
+	if (rc != 0) {
 		nv_get_screen_info(&g->nv, &pa, &w, &h, &depth, &pitch, &size);
 		if (size == 0 && freetnu_pci_reset(g->bus, g->dev, g->fn)) {
 			const char *how = "";

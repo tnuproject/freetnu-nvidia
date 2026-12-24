@@ -8,7 +8,17 @@
 #define NV_DEFINE_REGISTRY_KEY_TABLE
 #include "nv-reg.h"
 
-NV_STATUS os_registry_init(void) { return NV_OK; }
+/* The resource manager knows only what is written into its own list: a key that
+ * is not there reads as 0 (EnableMSI: no interrupt on a PC without INTx lines). */
+NV_STATUS
+os_registry_init(void)
+{
+	nv_parm_t *p;
+
+	for (p = nv_parms; p->name != NULL; p++)
+		RM(rm_write_registry_dword, NULL, p->name, *p->data);
+	return NV_OK;
+}
 
 void
 nvk_registry_defaults(void)

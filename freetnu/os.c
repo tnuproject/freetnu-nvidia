@@ -219,6 +219,20 @@ keep(const char *s)
 	nerrors += n;
 }
 
+/* a reason of FreeTNU's side: into the log and to the others */
+void
+nvk_error(const char *f, ...)
+{
+	static char why[300];
+	va_list ap;
+
+	va_start(ap, f);
+	vsnprintf(why, sizeof(why), f, ap);
+	va_end(ap);
+	keep(why);
+	nvk_log("nvidia: %s", why);
+}
+
 int
 nv_vprintf(NvU32 l, const char *f, va_list ap)
 {
@@ -244,7 +258,7 @@ int nv_dev_printf(struct nv_state_t *nv, NV_LOG_LEVEL l, const char *f, ...)
 void os_log_error(const char *f, va_list ap) { nv_vprintf(NV_DBG_ERRORS, f, ap); }
 /* nvdebug on the kernel command line: everything the driver has to say */
 void os_dbg_init(void) { if (freetnu_option("nvdebug")) level = NV_DBG_INFO; }
-void os_dbg_set_level(NvU32 l) { if (!freetnu_option("nvdebug")) level = l; }
+void os_dbg_set_level(NvU32 l) { if (!freetnu_option("nvdebug") && l != ~0u) level = l; }	/* ~0: as it is */
 void os_dbg_breakpoint(void) { }
 void os_dump_stack(void) { }
 void os_bug_check(NvU32 code, const char *msg) { freetnu_panic(msg); }
