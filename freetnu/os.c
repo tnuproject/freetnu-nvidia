@@ -269,17 +269,49 @@ void os_enable_console_access(void) { }
 
 /* ------------------------------------------------------------ time */
 
+/*
+ * The resource manager waits for the GPU by asking for the time again and
+ * again, for seconds when the GPU does not answer. Linux interrupts it there
+ * now and then; here the whole system would stand still. So who asks without
+ * a pause for a millisecond sleeps for one, unless it holds a spin lock.
+ */
+static int spin_locks;			/* held (by the only task that runs) */
+
+static void
+waits(void)
+{
+	static NvU64 who, since, last;
+	static int times;
+	NvU64 now = freetnu_uptime_us(), me;
+	char chan;
+
+	if (spin_locks != 0 || !freetnu_can_sleep())
+		return;
+	me = freetnu_curpid();
+	if (who != me || now - last > 500) {
+		who = me;
+		since = now;
+		times = 0;
+	}
+	last = now;
+	if (++times < 8 || now - since < 1000)
+		return;
+	freetnu_ksleep(&chan, 1, 0);
+	who = 0;
+}
+
 NV_STATUS
 os_get_system_time(NvU32 *sec, NvU32 *usec)
 {
 	uint64_t t = freetnu_time_us();
 
+	waits();
 	*sec = t / 1000000;
 	*usec = t % 1000000;
 	return NV_OK;
 }
-NvU64 os_get_monotonic_time_ns(void) { return freetnu_uptime_us() * 1000; }
-NvU64 os_get_monotonic_time_ns_hr(void) { return freetnu_uptime_us() * 1000; }
+NvU64 os_get_monotonic_time_ns(void) { waits(); return freetnu_uptime_us() * 1000; }
+NvU64 os_get_monotonic_time_ns_hr(void) { waits(); return freetnu_uptime_us() * 1000; }
 NvU64 os_get_monotonic_tick_resolution_ns(void) { return 1000; }
 
 NV_STATUS
@@ -301,9 +333,10 @@ os_delay(NvU32 ms)
 NV_STATUS
 os_delay_us(NvU32 us)
 {
-	if (us >= 2000)
+	if (us >= 1000)
 		return os_delay((us + 999) / 1000);
 	freetnu_delay(us);
+	waits();
 	return NV_OK;
 }
 
@@ -385,9 +418,10 @@ os_acquire_spinlock(void *l)
 	if (*held)
 		freetnu_panic("nvidia: a spin lock is taken twice");
 	*held = 1;
+	spin_locks++;
 	return 0;
 }
-void os_release_spinlock(void *l, NvU64 old) { *(int *)l = 0; }
+void os_release_spinlock(void *l, NvU64 old) { *(int *)l = 0; spin_locks--; }
 
 void *
 os_alloc_semaphore(NvU32 count)

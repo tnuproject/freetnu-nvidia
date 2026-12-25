@@ -31,6 +31,10 @@ struct gpu {
 	struct kqueue	bhq, bh2q;	/* second half of interrupts */
 	struct kwork	bh, bh2;
 	struct ktimer	rc;
+	struct ktimer	idle;		/* no program has it open */
+	struct kwork	idle_work;
+	int		start_rc;	/* of the last start, if it failed */
+	uint64_t	start_at;
 	struct nv_dma_device *dma;
 };
 struct nv_dma_device { struct gpu *gpu; };
@@ -671,7 +675,17 @@ gpu_get(struct gpu *g)		/* g->lock is held */
 	int rc;
 
 	if (!(g->nv.flags & NV_FLAG_INITIALIZED)) {
-		if ((rc = gpu_start(g)) != 0)
+		/*
+		 * It takes seconds, a reset too, and what failed once fails
+		 * again. Programs that look for a GPU (Steam starts a dozen)
+		 * get the same answer; the administrator can try anew.
+		 */
+		if (g->start_rc != 0 && (!os_is_administrator() || freetnu_uptime_us() - g->start_at < 60 * 1000000ull))
+			return g->start_rc;
+		rc = gpu_start(g);
+		g->start_rc = rc;
+		g->start_at = freetnu_uptime_us();
+		if (rc != 0)
 			return rc;
 	} else if (RM(rm_is_device_sequestered, &g->nv))
 		return -E_BUSY;
@@ -679,10 +693,24 @@ gpu_get(struct gpu *g)		/* g->lock is held */
 	return 0;
 }
 static void
+gpu_idle(void *arg)
+{
+	struct gpu *g = arg;
+
+	ksem_down(&g->lock);
+	if (g->usage == 0 && g->idle.at == 0)
+		gpu_stop(g);
+	ksem_up(&g->lock);
+}
+static void gpu_idle_timer(void *arg) { struct gpu *g = arg; kqueue_put(&nvk_queue, &g->idle_work, gpu_idle, g); }
+
+/* It goes off when nobody has wanted it for a while: a start takes long, and
+ * programs open it and close it again just to look. */
+static void
 gpu_put(struct gpu *g)
 {
 	if (--g->usage == 0)
-		gpu_stop(g);
+		ktimer_set(&g->idle, gpu_idle_timer, g, 10 * 1000000ull);
 }
 
 /* for nvidia-modeset and for descriptors with GPUs attached */
