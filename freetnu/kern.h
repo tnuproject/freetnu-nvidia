@@ -53,6 +53,7 @@ void	freetnu_pci_write(int bus, int dev, int func, int reg, uint32_t);
 int	freetnu_pci_next_bus(int after);
 /* kernel/src/drivers/pcipower.rs */
 int	freetnu_pci_wake(int bus, int dev, int func);	/* 0: it answers, in D0 */
+void	freetnu_pci_sleep(int bus, int dev, int func);	/* until the next wake */
 int	freetnu_pci_reset(int bus, int dev, int func);	/* 1: function-level reset done */
 struct acpi_call {		/* the arguments, in this order */
 	const uint8_t *guid;	/* 16 bytes, or NULL */
@@ -94,6 +95,9 @@ struct nv_file_ops {		/* results: 0 or a negative Linux errno */
 #define NV_FILES_GPU		0	/* /dev/nvidiactl, /dev/nvidiaN */
 #define NV_FILES_MODESET	1	/* /dev/nvidia-modeset */
 void	freetnu_nv_register(int kind, const struct nv_file_ops *);
+/* called when the machine goes to sleep (0) and when it woke up (1), by a
+ * thread that may sleep; 0: all went well */
+void	freetnu_nv_on_power(int (*)(int on));
 /* /dev/nvidiaN exists; pci: "0000:01:00.0" */
 void	freetnu_nv_device(int minor, int bus, int dev, int func, const char *name);
 /* why the GPU did not start (NULL: it did) */

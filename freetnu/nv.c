@@ -422,6 +422,10 @@ rc_tick(void *arg)
 {
 	struct gpu *g = arg;
 
+	if (g->nv.flags & NV_FLAG_SUSPENDED) {
+		ktimer_set(&g->rc, rc_tick, g, 1000000);
+		return;
+	}
 	if (g->nv.rc_timer_enabled && RM(rm_run_rc_callback, &g->nv) == NV_OK && g->nv.rc_timer_enabled)
 		ktimer_set(&g->rc, rc_tick, g, 1000000);
 	/* on battery the GPU has other limits than on the mains */
@@ -506,6 +510,8 @@ nvk_intr(void *arg)
 	NvU32 faults = 0, more = 0;
 	NvBool ours;
 
+	if (g->nv.flags & NV_FLAG_SUSPENDED)	/* there is nothing to read */
+		return 0;
 	g->nintr++;
 	RM(rm_gpu_handle_mmu_faults, &g->nv, &faults);
 	ours = RM(rm_isr, &g->nv, &more);
@@ -669,6 +675,8 @@ gpu_stop(struct gpu *g)
 	RM(rm_unref_dynamic_power, nv, NV_DYNAMIC_PM_COARSE);
 }
 
+static void gpu_idle_timer(void *);
+
 static int
 gpu_get(struct gpu *g)		/* g->lock is held */
 {
@@ -685,8 +693,10 @@ gpu_get(struct gpu *g)		/* g->lock is held */
 		rc = gpu_start(g);
 		g->start_rc = rc;
 		g->start_at = freetnu_uptime_us();
-		if (rc != 0)
+		if (rc != 0) {
+			ktimer_set(&g->idle, gpu_idle_timer, g, 10 * 1000000ull);
 			return rc;
+		}
 	} else if (RM(rm_is_device_sequestered, &g->nv))
 		return -E_BUSY;
 	g->usage++;
@@ -698,8 +708,11 @@ gpu_idle(void *arg)
 	struct gpu *g = arg;
 
 	ksem_down(&g->lock);
-	if (g->usage == 0 && g->idle.at == 0)
+	if (g->usage == 0 && g->idle.at == 0) {
 		gpu_stop(g);
+		/* started or not, it draws watts as long as it has power */
+		freetnu_pci_sleep(g->bus, g->dev, g->fn);
+	}
 	ksem_up(&g->lock);
 }
 static void gpu_idle_timer(void *arg) { struct gpu *g = arg; kqueue_put(&nvk_queue, &g->idle_work, gpu_idle, g); }
@@ -711,6 +724,58 @@ gpu_put(struct gpu *g)
 {
 	if (--g->usage == 0)
 		ktimer_set(&g->idle, gpu_idle_timer, g, 10 * 1000000ull);
+}
+
+/*
+ * The machine goes to sleep (on: it woke up). A GPU that nobody has open is
+ * stopped. One that is in use puts its state away, as before a suspend to
+ * RAM: the supply may go. What programs had in its memory is lost, as with
+ * NVIDIA's own setup unless it is told to keep it.
+ */
+static int
+power(int on)
+{
+	struct gpu *g;
+	int bad = 0;
+
+	for (g = gpus; g != NULL; g = g->next) {
+		nv_state_t *nv = &g->nv;
+
+		ksem_down(&g->lock);
+		if (!on) {
+			ktimer_cancel(&g->idle);
+			if (g->usage == 0)
+				gpu_stop(g);
+			if (nv->flags & NV_FLAG_INITIALIZED) {
+				NV_STATUS s;
+
+				if (modeset != NULL && modeset->suspend != NULL)
+					modeset->suspend(nv->gpu_id);
+				s = RM(rm_power_management, nv, NV_PM_ACTION_STANDBY);
+				if (s != NV_OK) {
+					nvk_log("nvidia: GPU %d cannot be suspended (%#x)\n", g->minor, s);
+					if (modeset != NULL && modeset->resume != NULL)
+						modeset->resume(nv->gpu_id);
+					bad++;
+					ksem_up(&g->lock);
+					continue;
+				}
+				nv->flags |= NV_FLAG_SUSPENDED;
+			}
+			freetnu_pci_sleep(g->bus, g->dev, g->fn);
+		} else if (nv->flags & NV_FLAG_SUSPENDED) {
+			if (freetnu_pci_wake(g->bus, g->dev, g->fn) != 0)
+				bad++;
+			freetnu_pci_write(g->bus, g->dev, g->fn, 4, (freetnu_pci_read(g->bus, g->dev, g->fn, 4) & 0xffff) | 6);
+			nv->flags &= ~NV_FLAG_SUSPENDED;
+			if (RM(rm_power_management, nv, NV_PM_ACTION_RESUME) != NV_OK)
+				bad++;
+			if (modeset != NULL && modeset->resume != NULL)
+				modeset->resume(nv->gpu_id);
+		}
+		ksem_up(&g->lock);
+	}
+	return bad;
 }
 
 /* for nvidia-modeset and for descriptors with GPUs attached */
@@ -1219,6 +1284,8 @@ attach(int bus, int dev, int fn)
 		gpu_info(&info, g);
 		modeset->probe(&info);
 	}
+	/* until a program opens it, it sleeps */
+	ktimer_set(&g->idle, gpu_idle_timer, g, 10 * 1000000ull);
 	return 1;
 fail_locks:
 	RM(rm_destroy_event_locks, nv);
@@ -1263,6 +1330,7 @@ kmod_init(void)
 		return 6;
 	}
 	freetnu_nv_register(NV_FILES_GPU, &file_ops);
+	freetnu_nv_on_power(power);
 	return 0;
 }
 
