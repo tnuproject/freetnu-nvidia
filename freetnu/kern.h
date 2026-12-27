@@ -106,7 +106,7 @@ void	freetnu_nv_range(void *ranges, uint64_t pa, uint64_t size);
 /* the open file behind a descriptor of the caller, and its minor number */
 void	*freetnu_nv_file_get(int fd, int *minor, void **hold);
 void	freetnu_nv_file_put(void *hold);
-void	freetnu_nv_event(void);			/* programs in poll look again */
+void	freetnu_nv_tell(const void *file);	/* who polls it looks again */
 int	freetnu_nv_user_page(uint64_t va, int write, uint64_t *pa);	/* pinned */
 void	freetnu_nv_user_unpin(uint64_t pa);
 uint64_t freetnu_nv_user_device_page(uint64_t va);	/* a mapped BAR page, or 0 */

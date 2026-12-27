@@ -219,7 +219,7 @@ nvkms_event_queue_changed(nvkms_per_open_handle_t *o, NvBool available)
 	if (o->type == NVKMS_CLIENT_USER_SPACE) {
 		o->available = available;
 		if (available)
-			freetnu_nv_event();
+			freetnu_nv_tell(o);
 	} else if (available)
 		kqueue_put(&queue, &o->work, tell_kernel_client, o->device);
 }

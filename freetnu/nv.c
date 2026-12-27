@@ -395,7 +395,7 @@ nv_post_event(nv_event_t *e, NvHandle handle, NvU32 index, NvU32 info32, NvU16 i
 		f->tail = v;
 	} else
 		f->pending = 1;
-	freetnu_nv_event();
+	freetnu_nv_tell(f);
 }
 
 NvS32
