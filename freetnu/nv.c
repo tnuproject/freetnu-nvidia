@@ -52,6 +52,8 @@ struct file {
 	size_t			nattached;
 	int			open_rc;
 	NvU32			open_status;
+	uint32_t		owner_pid;
+	uint32_t		owner_euid;
 };
 
 static struct gpu ctl, *gpus;
@@ -282,9 +284,63 @@ nv_register_phys_pages(nv_state_t *nv, NvU64 *pa, NvU64 count, NvU32 cache, void
 }
 void nv_unregister_phys_pages(nv_state_t *nv, void *priv) { nvk_free(priv); }
 
-NV_STATUS nv_register_sgt(nv_state_t *nv, NvU64 *pa, NvU64 count, NvU32 cache, void **priv, struct sg_table *sgt, void *import, NvBool ro)
-{ return NV_ERR_NOT_SUPPORTED; }
-void nv_unregister_sgt(nv_state_t *nv, struct sg_table **sgt, void **import, void *priv) { }
+/* DMA-BUF / SGT callbacks registered by nvidia-drm.kmod when loaded */
+struct nv_drm_dma_ops {
+	int	(*sgt_to_pages)(void *sgt, uint64_t *pa, uint64_t count);
+	int	(*import_sgt)(void *sgt, void *gem);
+	void	(*release_sgt)(void *sgt, void *gem);
+	int	(*import_dma_buf)(void *dmabuf, uint32_t *size, void **sgt_out,
+		    void **priv_out);
+	int	(*import_from_fd)(int32_t fd, uint32_t *size, void **sgt_out,
+		    void **priv_out);
+	void	(*release_dma_buf)(void *priv);
+};
+extern const void *freetnu_nv_get_drm_dma_ops(void);
+
+static const struct nv_drm_dma_ops *
+drm_dma_ops(void)
+{
+	return freetnu_nv_get_drm_dma_ops();
+}
+
+NV_STATUS
+nv_register_sgt(nv_state_t *nv, NvU64 *pa, NvU64 count, NvU32 cache, void **priv, struct sg_table *sgt, void *import, NvBool ro)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+	struct mem *m;
+	NvU64 i;
+
+	if (ops == NULL || ops->sgt_to_pages == NULL || sgt == NULL || count == 0)
+		return NV_ERR_NOT_SUPPORTED;
+	m = mem_new(count);
+	if (m == NULL)
+		return NV_ERR_NO_MEMORY;
+	if (ops->sgt_to_pages(sgt, m->pa, count) != 0) {
+		nvk_free(m);
+		return NV_ERR_INVALID_ARGUMENT;
+	}
+	m->cache = cache;
+	m->pages = sgt;
+	m->import = import;
+	for (i = 0; i < count; i++)
+		pa[i] = m->pa[i];
+	*priv = m;
+	return NV_OK;
+}
+
+void
+nv_unregister_sgt(nv_state_t *nv, struct sg_table **sgt, void **import, void *priv)
+{
+	struct mem *m = priv;
+
+	if (m == NULL)
+		return;
+	if (sgt != NULL)
+		*sgt = m->pages;
+	if (import != NULL)
+		*import = m->import;
+	nvk_free(m);
+}
 
 NV_STATUS nv_get_num_phys_pages(void *priv, NvU32 *n) { *n = ((struct mem *)priv)->n; return NV_OK; }
 NV_STATUS
@@ -303,7 +359,15 @@ NvBool nv_requires_dma_remap(nv_state_t *nv) { return NV_FALSE; }
 void nv_set_dma_address_size(nv_state_t *nv, NvU32 bits) { }
 NV_STATUS nv_dma_map_alloc(nv_dma_device_t *d, NvU64 n, NvU64 *va, NvBool contig, NvBool ro, void **priv) { return NV_OK; }
 NV_STATUS nv_dma_unmap_alloc(nv_dma_device_t *d, NvU64 n, NvU64 *va, void **priv) { return NV_OK; }
-NV_STATUS nv_dma_map_sgt(nv_dma_device_t *d, NvU64 n, NvU64 *va, NvU32 c, NvBool ro, void **priv) { return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS
+nv_dma_map_sgt(nv_dma_device_t *d, NvU64 n, NvU64 *va, NvU32 c, NvBool ro, void **priv)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+
+	if (ops == NULL || ops->sgt_to_pages == NULL || priv == NULL || *priv == NULL)
+		return NV_ERR_NOT_SUPPORTED;
+	return ops->sgt_to_pages(*priv, va, n) == 0 ? NV_OK : NV_ERR_INVALID_ARGUMENT;
+}
 NV_STATUS nv_dma_map_peer(nv_dma_device_t *d, nv_dma_device_t *p, NvU8 bar, NvU64 n, NvU64 *va) { return NV_OK; }
 void nv_dma_unmap_peer(nv_dma_device_t *d, NvU64 n, NvU64 va) { }
 NV_STATUS nv_dma_map_mmio(nv_dma_device_t *d, NvU64 n, NvU64 *va) { return NV_OK; }
@@ -312,11 +376,68 @@ NvBool nv_dma_is_map_resource_usable(nv_dma_device_t *d) { return NV_TRUE; }
 void nv_dma_cache_invalidate(nv_dma_device_t *d, void *priv) { }
 void *nv_dma_get_dev_pagemap(NvU64 pa) { return NULL; }
 void nv_dma_put_dev_pagemap(void *p) { }
-NV_STATUS nv_dma_import_sgt(nv_dma_device_t *d, struct sg_table *s, struct drm_gem_object *o) { return NV_ERR_NOT_SUPPORTED; }
-void nv_dma_release_sgt(struct sg_table *s, struct drm_gem_object *o) { }
-NV_STATUS nv_dma_import_dma_buf(nv_dma_device_t *d, struct dma_buf *b, NvBool ro, NvU32 *size, struct sg_table **s, nv_dma_buf_t **o) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS nv_dma_import_from_fd(nv_dma_device_t *d, NvS32 fd, NvBool ro, NvU32 *size, struct sg_table **s, nv_dma_buf_t **o) { return NV_ERR_NOT_SUPPORTED; }
-void nv_dma_release_dma_buf(nv_dma_buf_t *b) { }
+
+NV_STATUS
+nv_dma_import_sgt(nv_dma_device_t *d, struct sg_table *s, struct drm_gem_object *o)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+
+	if (ops == NULL || ops->import_sgt == NULL)
+		return NV_ERR_NOT_SUPPORTED;
+	return ops->import_sgt(s, o) == 0 ? NV_OK : NV_ERR_INVALID_ARGUMENT;
+}
+
+void
+nv_dma_release_sgt(struct sg_table *s, struct drm_gem_object *o)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+
+	if (ops != NULL && ops->release_sgt != NULL)
+		ops->release_sgt(s, o);
+}
+
+NV_STATUS
+nv_dma_import_dma_buf(nv_dma_device_t *d, struct dma_buf *b, NvBool ro, NvU32 *size, struct sg_table **s, nv_dma_buf_t **o)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+	void *sgt_out = NULL, *priv_out = NULL;
+	int rc;
+
+	if (ops == NULL || ops->import_dma_buf == NULL)
+		return NV_ERR_NOT_SUPPORTED;
+	rc = ops->import_dma_buf(b, size, &sgt_out, &priv_out);
+	if (rc != 0)
+		return rc == -2 ? NV_ERR_NOT_SUPPORTED : NV_ERR_INVALID_ARGUMENT;
+	*s = sgt_out;
+	*o = priv_out;
+	return NV_OK;
+}
+
+NV_STATUS
+nv_dma_import_from_fd(nv_dma_device_t *d, NvS32 fd, NvBool ro, NvU32 *size, struct sg_table **s, nv_dma_buf_t **o)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+	void *sgt_out = NULL, *priv_out = NULL;
+	int rc;
+
+	if (ops == NULL || ops->import_from_fd == NULL)
+		return NV_ERR_NOT_SUPPORTED;
+	rc = ops->import_from_fd(fd, size, &sgt_out, &priv_out);
+	if (rc != 0)
+		return rc == -2 ? NV_ERR_NOT_SUPPORTED : NV_ERR_INVALID_ARGUMENT;
+	*s = sgt_out;
+	*o = priv_out;
+	return NV_OK;
+}
+
+void
+nv_dma_release_dma_buf(nv_dma_buf_t *b)
+{
+	const struct nv_drm_dma_ops *ops = drm_dma_ops();
+
+	if (ops != NULL && ops->release_dma_buf != NULL)
+		ops->release_dma_buf(b);
+}
 NV_STATUS nv_alias_pages(nv_state_t *nv, NvU32 n, NvU64 size, NvU32 contig, NvU32 cache, NvU64 guest, NvU64 *ptes, NvBool carveout, void **priv) { return NV_ERR_NOT_SUPPORTED; }
 
 /* ------------------------------------------------------------ finding GPUs and files */
@@ -709,9 +830,15 @@ gpu_idle(void *arg)
 
 	ksem_down(&g->lock);
 	if (g->usage == 0 && g->idle.at == 0) {
+		NvU32 w, h, depth, pitch;
+		NvU64 pa, size;
+
 		gpu_stop(g);
-		/* started or not, it draws watts as long as it has power */
-		freetnu_pci_sleep(g->bus, g->dev, g->fn);
+		/* started or not, it draws watts as long as it has power,
+		 * unless it is driving the firmware framebuffer */
+		nv_get_screen_info(&g->nv, &pa, &w, &h, &depth, &pitch, &size);
+		if (size == 0)
+			freetnu_pci_sleep(g->bus, g->dev, g->fn);
 	}
 	ksem_up(&g->lock);
 }
@@ -872,6 +999,8 @@ file_open(int minor, int flags, void **out)
 	if ((f = nvk_alloc(sizeof(*f))) == NULL)
 		return -E_NOMEM;
 	f->va_lock.count = 1;
+	f->owner_pid = freetnu_curpid();
+	f->owner_euid = freetnu_nv_euid();
 	if (minor == NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE) {
 		ctl.nv.flags |= NV_FLAG_INITIALIZED | NV_FLAG_CONTROL;
 		ctl.usage++;
@@ -921,7 +1050,9 @@ file_close(void *p)
 	struct event *v;
 
 	if (g != NULL) {
+		nv_close_ctx_push(f->owner_pid, f->owner_euid);
 		RM(rm_cleanup_file_private, &g->nv, &f->nvfp);
+		nv_close_ctx_pop();
 		if (g == &ctl) {
 			if (--ctl.usage == 0)
 				ctl.nv.flags &= ~NV_FLAG_INITIALIZED;

@@ -281,12 +281,19 @@ NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *o, NvU32 cmd, voi
 void nvkms_lock_pm_from_kapi(void) { }
 void nvkms_unlock_pm_from_kapi(void) { }
 
-/* for the DRM side (nvidia-drm), when there is one */
+/* for the DRM side (nvidia-drm) */
 __attribute__((visibility("default"))) NvBool
 nvKmsKapiGetFunctionsTable(struct NvKmsKapiFunctionsTable *t)
 {
 	return nvKmsKapiGetFunctionsTableInternal(t);
 }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiF16ToF32(NvU16 a) { return nvKmsKapiF16ToF32Internal(a); }
+__attribute__((visibility("default"))) NvU16 nvKmsKapiF32ToF16(NvU32 a) { return nvKmsKapiF32ToF16Internal(a); }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiF32Mul(NvU32 a, NvU32 b) { return nvKmsKapiF32MulInternal(a, b); }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiF32Div(NvU32 a, NvU32 b) { return nvKmsKapiF32DivInternal(a, b); }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiF32Add(NvU32 a, NvU32 b) { return nvKmsKapiF32AddInternal(a, b); }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiF32ToUI32RMinMag(NvU32 a, NvBool exact) { return nvKmsKapiF32ToUI32RMinMagInternal(a, exact); }
+__attribute__((visibility("default"))) NvU32 nvKmsKapiUI32ToF32(NvU32 a) { return nvKmsKapiUI32ToF32Internal(a); }
 
 /* ------------------------------------------------------------ the device file */
 

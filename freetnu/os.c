@@ -34,7 +34,7 @@ NV_STATUS os_memcpy_to_user(void *d, const void *s, NvU32 n)
 void *
 os_map_kernel_space(NvU64 pa, NvU64 size, NvU32 mode)
 {
-	uint64_t first = pa & ~0xfffull, pages = ((pa & 0xfff) + size + 0xfff) >> 12, va, i;
+	uint64_t first = pa & ~0xfffull, pages = ((pa & 0xfff) + size + 0xfff) >> 12, va;
 	int cache = mode == NV_MEMORY_CACHED ? CACHE_WB : mode == NV_MEMORY_WRITECOMBINED ? CACHE_WC : CACHE_UC;
 
 	if (size == 0 || pa == 0)
@@ -42,11 +42,9 @@ os_map_kernel_space(NvU64 pa, NvU64 size, NvU32 mode)
 	va = freetnu_kva_alloc(pages);
 	if (va == 0)
 		return NULL;
-	for (i = 0; i < pages; i++) {
-		if (!freetnu_kva_map(va + (i << 12), first + (i << 12), 1, cache)) {
-			freetnu_kva_free(va, pages);
-			return NULL;
-		}
+	if (!freetnu_kva_map_range(va, first, pages, 1, cache)) {
+		freetnu_kva_free(va, pages);
+		return NULL;
 	}
 	return (void *)(va + (pa & 0xfff));
 }
@@ -357,7 +355,64 @@ os_get_cpu_frequency(void)
 
 /* ------------------------------------------------------------ tasks */
 
-NvU32 os_get_current_process(void) { return freetnu_curpid(); }
+/*
+ * Deferred file_close() runs on kthread::WORK (euid 0, kworker pid) instead of
+ * the exiting client process. Temporarily present the file owner's pid/euid to
+ * RM during rm_cleanup_file_private() so osValidateClientTokens() accepts
+ * auto-unmapping the client's CPU mappings.
+ */
+#define MAX_CLOSE_CTX 16
+static struct {
+	uint32_t	tid;
+	uint32_t	pid;
+	uint32_t	euid;
+	int		used;
+} close_ctx[MAX_CLOSE_CTX];
+
+void
+nv_close_ctx_push(uint32_t pid, uint32_t euid)
+{
+	uint32_t tid = freetnu_curpid();
+	int i;
+
+	for (i = 0; i < MAX_CLOSE_CTX; i++) {
+		if (!close_ctx[i].used) {
+			close_ctx[i].tid = tid;
+			close_ctx[i].pid = pid;
+			close_ctx[i].euid = euid;
+			close_ctx[i].used = 1;
+			return;
+		}
+	}
+}
+
+void
+nv_close_ctx_pop(void)
+{
+	uint32_t tid = freetnu_curpid();
+	int i;
+
+	for (i = MAX_CLOSE_CTX - 1; i >= 0; i--) {
+		if (close_ctx[i].used && close_ctx[i].tid == tid) {
+			close_ctx[i].used = 0;
+			return;
+		}
+	}
+}
+
+NvU32
+os_get_current_process(void)
+{
+	uint32_t tid = freetnu_curpid();
+	int i;
+
+	if (!freetnu_in_interrupt()) {
+		for (i = MAX_CLOSE_CTX - 1; i >= 0; i--)
+			if (close_ctx[i].used && close_ctx[i].tid == tid)
+				return close_ctx[i].pid;
+	}
+	return tid;
+}
 void os_get_current_process_name(char *b, NvU32 n) { if (n > 0) { freetnu_curname(b, n); b[n - 1] = 0; } }
 NV_STATUS
 os_get_current_thread(NvU64 *id)
@@ -381,7 +436,23 @@ os_check_access(RsAccessRight r)
 		return freetnu_nv_capable(38) || freetnu_nv_capable(21);
 	return r == RS_ACCESS_NICE ? freetnu_nv_capable(23) : NV_FALSE;
 }
-NV_STATUS os_get_euid(NvU32 *uid) { *uid = freetnu_nv_euid(); return NV_OK; }
+NV_STATUS
+os_get_euid(NvU32 *uid)
+{
+	uint32_t tid = freetnu_curpid();
+	int i;
+
+	if (!freetnu_in_interrupt()) {
+		for (i = MAX_CLOSE_CTX - 1; i >= 0; i--) {
+			if (close_ctx[i].used && close_ctx[i].tid == tid) {
+				*uid = close_ctx[i].euid;
+				return NV_OK;
+			}
+		}
+	}
+	*uid = freetnu_nv_euid();
+	return NV_OK;
+}
 void *os_get_pid_info(void) { return NULL; }
 void os_put_pid_info(void *p) { }
 NV_STATUS os_find_ns_pid(void *p, NvU32 *pid) { return NV_ERR_NOT_SUPPORTED; }
