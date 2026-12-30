@@ -32,6 +32,7 @@ int	freetnu_copyout(const void *kaddr, uint64_t uaddr, size_t);
 uint64_t freetnu_kva_alloc(size_t pages);
 void	freetnu_kva_free(uint64_t va, size_t pages);
 int	freetnu_kva_map(uint64_t va, uint64_t pa, int write, int cache);
+int	freetnu_kva_map_range(uint64_t va, uint64_t pa, size_t pages, int write, int cache);
 uint64_t freetnu_contig_alloc(size_t pages, size_t align_pages, uint64_t high);
 int	freetnu_contig_free(uint64_t pa, size_t pages);
 uint64_t freetnu_uptime_us(void);
@@ -45,6 +46,8 @@ int	freetnu_can_sleep(void);
 int	freetnu_in_interrupt(void);
 /* 0 woken, 1 timed out, 2 a signal came (only with intr) */
 int	freetnu_ksleep(const volatile void *chan, uint64_t timeout_ms, int intr);
+int	freetnu_ksleep_seq(const volatile void *chan, const volatile uint64_t *seq,
+	    uint64_t expected, uint64_t timeout_ms, int intr);
 void	freetnu_kwakeup(const volatile void *chan, int one);
 void	freetnu_yield(void);
 void	freetnu_kthread_spawn(void (*)(void *), void *, const char *name);
@@ -167,6 +170,8 @@ void	nvk_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void	nvk_errors_start(void);
 void	nvk_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *nvk_errors(void);
+void	nv_close_ctx_push(uint32_t pid, uint32_t euid);
+void	nv_close_ctx_pop(void);
 
 struct ksem {				/* counting semaphore; 1: a mutex */
 	int	count;
@@ -186,6 +191,7 @@ struct kwork {				/* one function to run in a queue */
 struct kqueue {				/* a thread that runs them in order */
 	struct kwork	*head, *tail;
 	uint64_t	put, done;	/* how many were queued, were run */
+	volatile uint64_t seq;		/* incremented on every wake/stop */
 	int		started, stop, unloading;
 };
 void	kqueue_start(struct kqueue *, const char *name);
